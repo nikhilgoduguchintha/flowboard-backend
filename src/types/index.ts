@@ -156,6 +156,7 @@ declare global {
     interface Request {
       user: User;
       memberRole: "manager" | "developer";
+      issueProjectId?: string;
     }
   }
 }

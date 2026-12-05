@@ -1,7 +1,7 @@
 import { Router } from "express";
 import type { Request, Response } from "express";
 import { supabase } from "../lib/supabase";
-import { requireManager } from "../middleware/authorize";
+import { requireManager, requireMembership } from "../middleware/authorize";
 
 const router = Router();
 
@@ -41,6 +41,7 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
 
 router.get(
   "/:projectId",
+  requireMembership,
   async (req: Request, res: Response): Promise<void> => {
     const { data, error } = await supabase
       .from("projects")

@@ -2,10 +2,11 @@ import { Router } from "express";
 import type { Request, Response } from "express";
 import { buildUserContext, resolveLayout } from "../engine/layoutResolver";
 import { getLayout, setLayout } from "../services/cacheService";
+import { requireMembership } from "../middleware/authorize";
 
 const router = Router();
 
-router.get("/", async (req: Request, res: Response): Promise<void> => {
+router.get("/", requireMembership, async (req: Request, res: Response): Promise<void> => {
   const { projectId } = req.query as { projectId?: string };
   const userId = req.user.id;
 

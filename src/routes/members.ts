@@ -2,6 +2,8 @@ import { Router } from "express";
 import type { Request, Response } from "express";
 import { supabase } from "../lib/supabase";
 import { invalidateUserLayout } from "../services/cacheService";
+import { disconnectUserFromProject } from "../services/sseManager";
+import { requireMembership, requireRole } from "../middleware/authorize";
 
 const router = Router();
 
@@ -9,6 +11,7 @@ const router = Router();
 
 router.get(
   "/:projectId/members",
+  requireMembership,
   async (req: Request, res: Response): Promise<void> => {
     const { data, error } = await supabase
       .from("project_members")
@@ -26,19 +29,17 @@ router.get(
   }
 );
 
-// ─── Invite Member — Manager or Developer ────────────────────────────────────
+// ─── Invite Member — Manager Only ────────────────────────────────────────────
 
 router.post(
   "/:projectId/members",
+  requireRole("manager"),
   async (req: Request, res: Response): Promise<void> => {
     const { email, role } = req.body as {
       email: string;
       role: "manager" | "developer";
     };
-    const { projectId, userId } = req.params as {
-      projectId: string;
-      userId: string;
-    };
+    const { projectId } = req.params as { projectId: string };
 
     if (!email || !role) {
       res.status(400).json({ error: "email and role are required" });
@@ -99,24 +100,12 @@ router.post(
 
 router.delete(
   "/:projectId/members/:userId",
+  requireRole("manager"),
   async (req: Request, res: Response): Promise<void> => {
     const { projectId, userId } = req.params as {
       projectId: string;
       userId: string;
     };
-
-    // Verify requester is a manager
-    const { data: requester } = await supabase
-      .from("project_members")
-      .select("role")
-      .eq("project_id", projectId)
-      .eq("user_id", req.user.id)
-      .single();
-
-    if (requester?.role !== "manager") {
-      res.status(403).json({ error: "Only managers can remove members" });
-      return;
-    }
 
     // Prevent removing the project owner
     const { data: project } = await supabase
@@ -143,6 +132,10 @@ router.delete(
 
     // Invalidate their layout cache
     await invalidateUserLayout(userId, projectId);
+
+    // Cut off live updates to any tab they still have open on this project.
+    // (The webhook does this too; doing it here makes it immediate.)
+    disconnectUserFromProject(userId, projectId);
 
     res.json({ message: "Member removed successfully" });
   }

@@ -1,8 +1,9 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
+import type { RequestHandler } from "express";
 
-import { rateLimiter, authLimiter, sseLimiter } from "./middleware/rateLimiter";
+import { ipFloodGuard, userLimiter, sseLimiter } from "./middleware/rateLimiter";
 import { authenticate } from "./middleware/authenticate";
 
 import authRoutes from "./routes/auth";
@@ -13,12 +14,24 @@ import sprintRoutes from "./routes/sprints";
 import issueRoutes from "./routes/issues";
 import commentRoutes from "./routes/comments";
 import searchRoutes from "./routes/search";
+import activityRoutes from "./routes/activity";
 import eventRoutes from "./routes/events";
 import webhookRoutes from "./routes/webhooks";
 import healthRoutes from "./routes/health";
 
 const app = express();
 const PORT = process.env.PORT ?? 3000;
+
+// ─── Proxy Trust ──────────────────────────────────────────────────────────────
+// Behind a reverse proxy (Render), req.ip is the proxy's address unless we
+// trust X-Forwarded-For — and then every user shares one rate-limit budget.
+// TRUST_PROXY = number of proxy hops in front of the app. Render sets
+// RENDER=true, so default to 1 hop there. Locally, leave it off: trusting the
+// header with no proxy in front would let clients spoof their IP.
+const trustProxy = process.env.TRUST_PROXY ?? (process.env.RENDER ? "1" : "");
+if (trustProxy) {
+  app.set("trust proxy", Number(trustProxy));
+}
 
 // ─── Global Middleware ────────────────────────────────────────────────────────
 
@@ -48,19 +61,27 @@ app.use(express.json());
 // Render uses this to verify service is alive
 app.use("/health", healthRoutes);
 
-// Auth routes — stricter rate limiter, no JWT needed
-app.use("/api/auth", authLimiter, authRoutes);
+// Flood guard — generous per-IP cap on every /api request (incl. auth),
+// applied before authentication so token floods can't hammer Supabase Auth
+app.use("/api", ipFloodGuard);
+
+// Auth routes — no JWT needed; login/signup carry their own strict limiters
+app.use("/api/auth", authRoutes);
 
 // Webhook — no JWT auth, verified by webhook secret instead
 app.use("/webhooks", webhookRoutes);
 
 // ─── Protected Routes — JWT Required ─────────────────────────────────────────
 
-app.use("/api", rateLimiter, (req, res, next) => {
-  // Skip authenticate for SSE — it has its own token verification
-  if (req.path === "/events") return next();
-  authenticate(req, res, next);
-});
+// SSE verifies its own token (EventSource can't send headers) and has its own
+// limiter, so it skips authenticate and the per-user limiter.
+const exceptSse =
+  (mw: RequestHandler): RequestHandler =>
+  (req, res, next) =>
+    req.path === "/events" ? next() : mw(req, res, next);
+
+// authenticate first so the per-user limiter can key on req.user.id
+app.use("/api", exceptSse(authenticate), exceptSse(userLimiter));
 
 // Layout — SDUI engine endpoint
 app.use("/api/layout", layoutRoutes);
@@ -86,6 +107,9 @@ app.use("/api", commentRoutes);
 
 // Search — nested under projects
 app.use("/api/projects", searchRoutes);
+
+// Activity feed — nested under projects
+app.use("/api/projects", activityRoutes);
 
 // ─── 404 Handler ─────────────────────────────────────────────────────────────
 

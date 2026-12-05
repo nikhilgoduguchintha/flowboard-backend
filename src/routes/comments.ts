@@ -1,6 +1,7 @@
 import { Router } from "express";
 import type { Request, Response } from "express";
 import { supabase } from "../lib/supabase";
+import { requireIssueAccess } from "../middleware/authorize";
 
 const router = Router();
 
@@ -8,6 +9,7 @@ const router = Router();
 
 router.get(
   "/issues/:issueId/comments",
+  requireIssueAccess,
   async (req: Request, res: Response): Promise<void> => {
     const { data, error } = await supabase
       .from("comments")
@@ -33,6 +35,7 @@ router.get(
 
 router.post(
   "/issues/:issueId/comments",
+  requireIssueAccess,
   async (req: Request, res: Response): Promise<void> => {
     const { content } = req.body as { content: string };
 
@@ -41,8 +44,37 @@ router.post(
       return;
     }
 
-    // Extract @mentions from content
-    const mentions = [...content.matchAll(/@([a-z0-9_-]+)/g)].map((m) => m[1]);
+    // Extract @mentions from content: "@" at the start or after whitespace
+    // (so "name@example.com" isn't a mention). Handles are stored lowercase,
+    // so "@Nikhil" counts too; duplicates are dropped and the list is capped.
+    const handles = [
+      ...new Set(
+        [...content.matchAll(/(?:^|\s)@([A-Za-z0-9_-]{3,20})/g)].map((m) =>
+          m[1].toLowerCase()
+        )
+      ),
+    ].slice(0, 20);
+
+    // comments.mentions is uuid[]: store the user IDs of mentioned project
+    // members. Unknown handles and non-members are dropped (the comment still
+    // posts), and so is the author — you don't get notified of yourself.
+    let mentions: string[] = [];
+    if (handles.length > 0) {
+      const { data: mentioned, error: lookupError } = await supabase
+        .from("project_members")
+        .select("user_id, users!inner ( user_handle )")
+        .eq("project_id", req.issueProjectId!)
+        .in("users.user_handle", handles);
+
+      if (lookupError) {
+        res.status(500).json({ error: "Couldn't add comment. Please try again." });
+        return;
+      }
+
+      mentions = (mentioned ?? [])
+        .map((m) => m.user_id as string)
+        .filter((id) => id !== req.user.id);
+    }
 
     const { data, error } = await supabase
       .from("comments")
@@ -61,9 +93,8 @@ router.post(
       .single();
 
     if (error || !data) {
-      res
-        .status(400)
-        .json({ error: error?.message ?? "Failed to add comment" });
+      // Don't send database errors to the client
+      res.status(500).json({ error: "Couldn't add comment. Please try again." });
       return;
     }
 

@@ -4,27 +4,35 @@ import type { ActionResult, Action } from "../types/index";
 interface WebhookPayload {
   type: "INSERT" | "UPDATE" | "DELETE";
   table: string;
-  record: Record<string, unknown>;
+  // Supabase sends record: null on DELETE (the row is in old_record), and
+  // old_record: null on INSERT
+  record: Record<string, unknown> | null;
   old_record: Record<string, unknown> | null;
 }
+
+type Row = Record<string, unknown>;
 
 export async function resolveActions(
   payload: WebhookPayload
 ): Promise<ActionResult | null> {
   const { type: event, table, record, old_record } = payload;
 
+  // The row the event is about: the new row, or the deleted one on DELETE
+  const row = record ?? old_record;
+  if (!row) return null;
+
   switch (table) {
     case "issues":
-      return resolveIssueActions(event, record, old_record);
+      return resolveIssueActions(event, record, old_record, row);
 
     case "sprints":
-      return resolveSprintActions(event, record, old_record);
+      return resolveSprintActions(event, record, old_record, row);
 
     case "comments":
-      return resolveCommentActions(event, record);
+      return resolveCommentActions(event, row);
 
     case "project_members":
-      return resolveMemberActions(event, record);
+      return resolveMemberActions(event, row);
 
     default:
       return null;
@@ -35,12 +43,13 @@ export async function resolveActions(
 
 function resolveIssueActions(
   event: string,
-  record: Record<string, unknown>,
-  old_record: Record<string, unknown> | null
+  record: Row | null,
+  old_record: Row | null,
+  row: Row
 ): ActionResult {
   const actions: Action[] = [];
 
-  if (event === "UPDATE" && old_record) {
+  if (event === "UPDATE" && record && old_record) {
     if (record.status !== old_record.status) {
       actions.push({
         type: "move_card",
@@ -71,7 +80,7 @@ function resolveIssueActions(
     }
   }
 
-  if (event === "INSERT") {
+  if (event === "INSERT" && record) {
     actions.push({
       type: "invalidate_issues",
       projectId: record.project_id as string,
@@ -91,23 +100,41 @@ function resolveIssueActions(
     });
   }
 
-  const projectId = (record?.project_id ?? old_record?.project_id) as
-    | string
-    | null;
+  // Layout facts computed from issues (open bugs, overdue, assigned count)
+  // may have changed: clear every member's cached layout and tell open
+  // boards to refetch it. Only for changes that can affect those facts, so
+  // edits like a title or description change don't trigger a refetch.
+  if (affectsLayout(event, record, old_record)) {
+    actions.push({ type: "invalidate_layout" });
+  }
 
-  return { projectId, actions };
+  return { projectId: (row.project_id as string) ?? null, actions };
+}
+
+// Issue fields the layout rules read (see buildUserContext)
+const LAYOUT_ISSUE_FIELDS = ["status", "type", "due_date", "assignee_id"];
+
+function affectsLayout(
+  event: string,
+  record: Row | null,
+  old_record: Row | null
+): boolean {
+  if (event === "INSERT" || event === "DELETE") return true;
+  if (event !== "UPDATE" || !record || !old_record) return false;
+  return LAYOUT_ISSUE_FIELDS.some((f) => record[f] !== old_record[f]);
 }
 
 // ─── Sprint Actions ───────────────────────────────────────────────────────────
 
 function resolveSprintActions(
   event: string,
-  record: Record<string, unknown>,
-  old_record: Record<string, unknown> | null
+  record: Row | null,
+  old_record: Row | null,
+  row: Row
 ): ActionResult {
   const actions: Action[] = [];
 
-  if (event === "UPDATE" && old_record) {
+  if (event === "UPDATE" && record && old_record) {
     const statusChanged = record.status !== old_record.status;
 
     if (statusChanged) {
@@ -124,7 +151,7 @@ function resolveSprintActions(
   }
 
   return {
-    projectId: record.project_id as string,
+    projectId: (row.project_id as string) ?? null,
     actions,
   };
 }
@@ -133,19 +160,26 @@ function resolveSprintActions(
 
 async function resolveCommentActions(
   event: string,
-  record: Record<string, unknown>
+  row: Row
 ): Promise<ActionResult> {
   const actions: Action[] = [];
 
-  // Look up project_id via the issue
-  const issueId = record.issue_id as string;
+  // Look up project_id via the issue. maybeSingle: when a whole issue is
+  // deleted its comments are deleted too, and the issue is already gone —
+  // projectId is then null and nothing is pushed (remove_card covers it).
+  const issueId = row.issue_id as string;
   const { data: issue } = await supabase
     .from("issues")
     .select("project_id")
     .eq("id", issueId)
-    .single();
+    .maybeSingle();
 
   const projectId = issue?.project_id ?? null;
+
+  // Other viewers of the issue see a deleted comment disappear
+  if (event === "DELETE") {
+    actions.push({ type: "invalidate_comments", issueId });
+  }
 
   if (event === "INSERT") {
     actions.push({
@@ -153,13 +187,17 @@ async function resolveCommentActions(
       issueId,
     });
 
-    const mentions = record.mentions as string[];
+    // Handled server-side only (webhookHandler sends a personal notification
+    // to each mentioned member); never broadcast to the project.
+    // mentions holds user IDs, resolved and member-checked when posted.
+    const mentions = row.mentions as string[];
     if (mentions?.length > 0) {
       actions.push({
         type: "notify_mentions",
-        mentions,
+        userIds: mentions,
         issueId,
-        message: "You were mentioned in a comment",
+        commentId: row.id as string,
+        authorId: row.author_id as string,
       });
     }
   }
@@ -173,21 +211,18 @@ async function resolveCommentActions(
 
 // ─── Member Actions ───────────────────────────────────────────────────────────
 
-function resolveMemberActions(
-  event: string,
-  record: Record<string, unknown>
-): ActionResult {
+function resolveMemberActions(event: string, row: Row): ActionResult {
   const actions: Action[] = [];
 
   if (["INSERT", "UPDATE", "DELETE"].includes(event)) {
     actions.push({
       type: "invalidate_layout",
-      userId: record.user_id as string,
+      userId: row.user_id as string,
     });
   }
 
   return {
-    projectId: record.project_id as string,
+    projectId: (row.project_id as string) ?? null,
     actions,
   };
 }

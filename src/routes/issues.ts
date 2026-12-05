@@ -2,6 +2,17 @@ import { Router } from "express";
 import type { Request, Response } from "express";
 import { supabase } from "../lib/supabase";
 import type { IssueType, IssuePriority } from "../types/index.js";
+import {
+  requireMembership,
+  requireIssueAccess,
+  validateIssueRefs,
+} from "../middleware/authorize";
+import { validate } from "../middleware/validate";
+import {
+  createIssueRules,
+  updateIssueRules,
+  updateStatusRules,
+} from "../validators/issues";
 
 const router = Router();
 
@@ -9,6 +20,7 @@ const router = Router();
 
 router.get(
   "/:projectId/issues",
+  requireMembership,
   async (req: Request, res: Response): Promise<void> => {
     const { sprintId, type, status, assigneeId } = req.query as Record<
       string,
@@ -47,6 +59,7 @@ router.get(
 
 router.get(
   "/issues/:issueId",
+  requireIssueAccess,
   async (req: Request, res: Response): Promise<void> => {
     const { data, error } = await supabase
       .from("issues")
@@ -73,8 +86,11 @@ router.get(
 
 router.post(
   "/:projectId/issues",
+  requireMembership,
+  validate(createIssueRules),
   async (req: Request, res: Response): Promise<void> => {
-    const { projectId } = req.params;
+    const { projectId } = req.params as { projectId: string };
+    // Shape and format already checked by createIssueRules
     const {
       type,
       title,
@@ -90,27 +106,26 @@ router.post(
     } = req.body as {
       type: IssueType;
       title: string;
-      description?: string;
+      description?: string | null;
       status?: string;
       priority?: IssuePriority;
-      assigneeId?: string;
-      sprintId?: string;
-      parentId?: string;
-      storyPoints?: number;
-      dueDate?: string;
+      assigneeId?: string | null;
+      sprintId?: string | null;
+      parentId?: string | null;
+      storyPoints?: number | null;
+      dueDate?: string | null;
       typeFields?: Record<string, unknown>;
     };
 
-    if (!type || !title) {
-      res.status(400).json({ error: "type and title are required" });
-      return;
-    }
-
-    const validTypes: IssueType[] = ["epic", "story", "task", "bug", "subtask"];
-    if (!validTypes.includes(type)) {
+    const refErrors = await validateIssueRefs(projectId, {
+      sprintId,
+      parentId,
+      assigneeId,
+    });
+    if (refErrors) {
       res
         .status(400)
-        .json({ error: `type must be one of: ${validTypes.join(", ")}` });
+        .json({ error: Object.values(refErrors)[0], fields: refErrors });
       return;
     }
 
@@ -131,7 +146,7 @@ router.post(
         issue_number: issueNumber,
         type,
         title,
-        description,
+        description: description ?? null,
         status: resolvedStatus,
         priority: priority ?? "medium",
         assignee_id: assigneeId ?? null,
@@ -146,9 +161,8 @@ router.post(
       .single();
 
     if (error || !data) {
-      res
-        .status(400)
-        .json({ error: error?.message ?? "Failed to create issue" });
+      // Input is validated above, so this is unexpected — don't leak DB details
+      res.status(500).json({ error: "Couldn't create the issue. Please try again." });
       return;
     }
 
@@ -160,7 +174,11 @@ router.post(
 
 router.patch(
   "/issues/:issueId",
+  requireIssueAccess,
+  validate(updateIssueRules),
   async (req: Request, res: Response): Promise<void> => {
+    // Shape and format already checked by updateIssueRules.
+    // undefined = "not sent, leave unchanged"; null = "clear this field".
     const {
       title,
       description,
@@ -173,15 +191,26 @@ router.patch(
       typeFields,
     } = req.body as {
       title?: string;
-      description?: string;
+      description?: string | null;
       status?: string;
       priority?: IssuePriority;
       assigneeId?: string | null;
       sprintId?: string | null;
-      storyPoints?: number;
-      dueDate?: string;
+      storyPoints?: number | null;
+      dueDate?: string | null;
       typeFields?: Record<string, unknown>;
     };
+
+    const refErrors = await validateIssueRefs(req.issueProjectId!, {
+      sprintId,
+      assigneeId,
+    });
+    if (refErrors) {
+      res
+        .status(400)
+        .json({ error: Object.values(refErrors)[0], fields: refErrors });
+      return;
+    }
 
     // ── Auto-promote: if sprint is being assigned, check current status ───────
     let autoPromoted = false;
@@ -221,9 +250,7 @@ router.patch(
       .single();
 
     if (error || !data) {
-      res
-        .status(400)
-        .json({ error: error?.message ?? "Failed to update issue" });
+      res.status(500).json({ error: "Couldn't save the issue. Please try again." });
       return;
     }
 
@@ -235,13 +262,10 @@ router.patch(
 
 router.patch(
   "/issues/:issueId/status",
+  requireIssueAccess,
+  validate(updateStatusRules),
   async (req: Request, res: Response): Promise<void> => {
     const { status } = req.body as { status: string };
-
-    if (!status) {
-      res.status(400).json({ error: "status is required" });
-      return;
-    }
 
     const { data, error } = await supabase
       .from("issues")
@@ -251,9 +275,7 @@ router.patch(
       .single();
 
     if (error || !data) {
-      res
-        .status(400)
-        .json({ error: error?.message ?? "Failed to update status" });
+      res.status(500).json({ error: "Couldn't update the status. Please try again." });
       return;
     }
 
@@ -265,6 +287,7 @@ router.patch(
 
 router.delete(
   "/issues/:issueId",
+  requireIssueAccess,
   async (req: Request, res: Response): Promise<void> => {
     const { error } = await supabase
       .from("issues")

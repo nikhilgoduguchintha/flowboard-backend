@@ -31,6 +31,19 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
     return;
   }
 
+  // Only project members may subscribe to a project's event stream
+  const { data: membership } = await supabase
+    .from("project_members")
+    .select("user_id")
+    .eq("project_id", projectId)
+    .eq("user_id", user.id)
+    .maybeSingle();
+
+  if (!membership) {
+    res.status(403).json({ error: "You are not a member of this project" });
+    return;
+  }
+
   // ── Dynamic CORS origin — only one value allowed by spec ────
   const requestOrigin = req.headers.origin ?? "";
   const allowedOrigin = allowedOrigins.includes(requestOrigin)
@@ -45,8 +58,8 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
   res.setHeader("Access-Control-Allow-Credentials", "true");
   res.flushHeaders();
 
-  // Register SSE connection
-  registerClient(user.id, projectId, res);
+  // Register this connection (a user may have several: tabs, projects)
+  const connectionId = registerClient(user.id, projectId, res);
 
   // Send initial connected event
   res.write(
@@ -61,7 +74,7 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
   // Cleanup on client disconnect
   req.on("close", () => {
     clearInterval(heartbeat);
-    removeClient(user.id);
+    removeClient(connectionId);
   });
 });
 

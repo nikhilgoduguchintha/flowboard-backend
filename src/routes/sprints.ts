@@ -3,6 +3,7 @@ import type { Request, Response } from "express";
 import { supabase } from "../lib/supabase";
 import { invalidateProjectLayout } from "../services/cacheService";
 import { pushToProject } from "../services/sseManager";
+import { requireMembership, requireRole } from "../middleware/authorize";
 
 const router = Router();
 
@@ -10,6 +11,7 @@ const router = Router();
 
 router.get(
   "/:projectId/sprints",
+  requireMembership,
   async (req: Request, res: Response): Promise<void> => {
     const { data, error } = await supabase
       .from("sprints")
@@ -30,6 +32,7 @@ router.get(
 
 router.post(
   "/:projectId/sprints",
+  requireRole("manager"),
   async (req: Request, res: Response): Promise<void> => {
     const { projectId } = req.params as { projectId: string };
     const { name, goal, startDate, endDate } = req.body as {
@@ -41,19 +44,6 @@ router.post(
 
     if (!name) {
       res.status(400).json({ error: "Sprint name is required" });
-      return;
-    }
-
-    // Check manager role
-    const { data: member } = await supabase
-      .from("project_members")
-      .select("role")
-      .eq("project_id", projectId)
-      .eq("user_id", req.user.id)
-      .single();
-
-    if (member?.role !== "manager") {
-      res.status(403).json({ error: "Only managers can create sprints" });
       return;
     }
 
@@ -99,24 +89,12 @@ router.post(
 
 router.post(
   "/:projectId/sprints/:sprintId/start",
+  requireRole("manager"),
   async (req: Request, res: Response): Promise<void> => {
     const { projectId, sprintId } = req.params as {
       projectId: string;
       sprintId: string;
     };
-
-    // Check manager
-    const { data: member } = await supabase
-      .from("project_members")
-      .select("role")
-      .eq("project_id", projectId)
-      .eq("user_id", req.user.id)
-      .single();
-
-    if (member?.role !== "manager") {
-      res.status(403).json({ error: "Only managers can start sprints" });
-      return;
-    }
 
     // Ensure no other sprint is currently active
     const { data: activeSprint } = await supabase
@@ -182,22 +160,23 @@ router.post(
 
 router.post(
   "/:projectId/sprints/:sprintId/close",
+  requireRole("manager"),
   async (req: Request, res: Response): Promise<void> => {
     const { projectId, sprintId } = req.params as {
       projectId: string;
       sprintId: string;
     };
 
-    // Check manager
-    const { data: member } = await supabase
-      .from("project_members")
-      .select("role")
+    // Confirm the sprint belongs to this project before touching any issues
+    const { data: sprint } = await supabase
+      .from("sprints")
+      .select("id")
+      .eq("id", sprintId)
       .eq("project_id", projectId)
-      .eq("user_id", req.user.id)
-      .single();
+      .maybeSingle();
 
-    if (member?.role !== "manager") {
-      res.status(403).json({ error: "Only managers can close sprints" });
+    if (!sprint) {
+      res.status(404).json({ error: "Sprint not found" });
       return;
     }
 
@@ -205,6 +184,7 @@ router.post(
     const { error: moveError } = await supabase
       .from("issues")
       .update({ sprint_id: null })
+      .eq("project_id", projectId)
       .eq("sprint_id", sprintId)
       .neq("status", "done");
 

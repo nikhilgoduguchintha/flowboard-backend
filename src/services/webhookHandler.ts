@@ -1,6 +1,10 @@
 import { supabase } from "../lib/supabase";
 import { resolveActions } from "../engine/actionResolver";
-import { pushToProject, pushToUser } from "./sseManager";
+import {
+  disconnectUserFromProject,
+  pushToProject,
+  pushToUser,
+} from "./sseManager";
 import { invalidateProjectLayout, invalidateUserLayout } from "./cacheService";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -9,7 +13,7 @@ interface WebhookPayload {
   type: "INSERT" | "UPDATE" | "DELETE";
   table: string;
   schema: string;
-  record: Record<string, unknown>;
+  record: Record<string, unknown> | null;
   old_record: Record<string, unknown> | null;
 }
 
@@ -17,15 +21,15 @@ interface WebhookPayload {
 
 export async function handleWebhook(payload: WebhookPayload): Promise<void> {
   // Log webhook for reliability — store before processing
+  const loggedPayload: Record<string, unknown> = {
+    table_name: payload.table,
+    event_type: payload.type,
+    ...payload,
+  };
+
   const { data: event, error: logError } = await supabase
     .from("webhook_events")
-    .insert({
-      payload: {
-        table_name: payload.table,
-        event_type: payload.type,
-        ...payload,
-      },
-    })
+    .insert({ payload: loggedPayload })
     .select("id")
     .single();
 
@@ -37,11 +41,23 @@ export async function handleWebhook(payload: WebhookPayload): Promise<void> {
     const result = await resolveActions(payload);
 
     if (!result || result.actions.length === 0) {
-      await markProcessed(event.id);
+      await markProcessed(event.id, loggedPayload, result?.projectId ?? null);
       return;
     }
 
     const { projectId, actions } = result;
+
+    // ── Removed member: close their live connections to this project ───────
+    // Covers removals that don't go through the API (e.g. the Supabase
+    // dashboard). Runs before the project push below so they don't get it.
+    if (
+      payload.table === "project_members" &&
+      payload.type === "DELETE" &&
+      payload.old_record?.user_id &&
+      projectId
+    ) {
+      disconnectUserFromProject(payload.old_record.user_id as string, projectId);
+    }
 
     // ── Handle layout invalidation ──────────────────────────────────────────
     const layoutAction = actions.find((a) => a.type === "invalidate_layout");
@@ -58,20 +74,28 @@ export async function handleWebhook(payload: WebhookPayload): Promise<void> {
     }
 
     // ── Push actions via SSE ────────────────────────────────────────────────
+    // notify_mentions is for specific users only — keep it out of the
+    // project-wide broadcast, or every member sees "You were mentioned"
+    const mentionAction = actions.find((a) => a.type === "notify_mentions");
+    const broadcastActions = actions.filter(
+      (a) => a.type !== "notify_mentions"
+    );
+
     if (projectId) {
       pushToProject(projectId, "update", {
-        actions: [...actions, { type: "invalidate_activity", projectId }],
+        actions: [...broadcastActions, { type: "invalidate_activity", projectId }],
       });
     }
 
     // ── Handle @mention notifications ───────────────────────────────────────
-    const mentionAction = actions.find((a) => a.type === "notify_mentions");
-    if (mentionAction) {
-      await handleMentionNotifications(
-        mentionAction.mentions as string[],
-        mentionAction.issueId as string,
-        mentionAction.message as string
-      );
+    if (mentionAction && projectId) {
+      await handleMentionNotifications({
+        projectId,
+        userIds: mentionAction.userIds as string[],
+        issueId: mentionAction.issueId as string,
+        commentId: mentionAction.commentId as string,
+        authorId: mentionAction.authorId as string,
+      });
     }
 
     // ── Handle user-specific layout invalidation via SSE ───────────────────
@@ -81,7 +105,7 @@ export async function handleWebhook(payload: WebhookPayload): Promise<void> {
       });
     }
 
-    await markProcessed(event.id);
+    await markProcessed(event.id, loggedPayload, projectId);
   } catch (err) {
     await markFailed(
       event.id,
@@ -101,33 +125,70 @@ async function getProjectMemberIds(projectId: string): Promise<string[]> {
   return data?.map((m) => m.user_id) ?? [];
 }
 
-async function handleMentionNotifications(
-  mentions: string[],
-  issueId: string,
-  message: string
-): Promise<void> {
-  if (mentions.length === 0) return;
+// Notifies each mentioned user. The IDs were resolved from project members
+// when the comment was posted; membership is re-checked here (someone may
+// have been removed since, or the row written outside the API), so the
+// issue is never revealed to outsiders. The author is never notified.
+async function handleMentionNotifications({
+  projectId,
+  userIds,
+  issueId,
+  commentId,
+  authorId,
+}: {
+  projectId: string;
+  userIds: string[];
+  issueId: string;
+  commentId: string;
+  authorId: string;
+}): Promise<void> {
+  if (!userIds?.length) return;
 
-  const { data: users } = await supabase
-    .from("users")
-    .select("id, user_handle")
-    .in("user_handle", mentions);
+  const [{ data: members }, { data: author }, { data: issue }] =
+    await Promise.all([
+      supabase
+        .from("project_members")
+        .select("user_id")
+        .eq("project_id", projectId)
+        .in("user_id", userIds),
+      supabase.from("users").select("name").eq("id", authorId).maybeSingle(),
+      supabase.from("issues").select("title").eq("id", issueId).maybeSingle(),
+    ]);
 
-  if (!users) return;
+  if (!members) return;
 
-  users.forEach((user) => {
-    pushToUser(user.id, "notification", {
-      type: "mention",
-      message,
-      issueId,
+  const who = author?.name ?? "Someone";
+  const where = issue?.title ? ` on "${issue.title}"` : "";
+  const message = `${who} mentioned you${where}`;
+
+  members
+    .map((m) => m.user_id as string)
+    .filter((userId) => userId !== authorId)
+    .forEach((userId) => {
+      pushToUser(userId, "notification", {
+        kind: "mention",
+        message,
+        projectId,
+        issueId,
+        commentId,
+      });
     });
-  });
 }
 
-async function markProcessed(eventId: string): Promise<void> {
+// Stamps the resolved project onto the stored payload so the activity feed
+// can be filtered per project (comments only know their issue_id, so the
+// project has to be resolved here rather than read from the raw record).
+async function markProcessed(
+  eventId: string,
+  loggedPayload: Record<string, unknown>,
+  projectId: string | null
+): Promise<void> {
   await supabase
     .from("webhook_events")
-    .update({ processed_at: new Date().toISOString() })
+    .update({
+      processed_at: new Date().toISOString(),
+      ...(projectId && { payload: { ...loggedPayload, project_id: projectId } }),
+    })
     .eq("id", eventId);
 }
 

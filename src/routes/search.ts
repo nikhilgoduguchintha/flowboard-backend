@@ -1,11 +1,13 @@
 import { Router } from "express";
 import type { Request, Response } from "express";
 import { supabase } from "../lib/supabase";
+import { requireMembership } from "../middleware/authorize";
 
 const router = Router();
 
 router.get(
   "/:projectId/search",
+  requireMembership,
   async (req: Request, res: Response): Promise<void> => {
     const { q, type, status, assigneeId } = req.query as Record<string, string>;
 

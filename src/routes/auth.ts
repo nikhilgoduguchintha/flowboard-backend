@@ -1,7 +1,7 @@
 import { Router } from "express";
 import type { Request, Response } from "express";
-import { supabase } from "../lib/supabase";
-import { authLimiter } from "../middleware/rateLimiter";
+import { supabase, createEphemeralAuthClient } from "../lib/supabase";
+import { loginLimiter, signupLimiter } from "../middleware/rateLimiter";
 
 const router = Router();
 
@@ -9,7 +9,7 @@ const router = Router();
 
 router.post(
   "/signup",
-  authLimiter,
+  signupLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const { email, password, name, userHandle, isManager } = req.body as {
       email: string;
@@ -90,7 +90,7 @@ router.post(
 
 router.post(
   "/login",
-  authLimiter,
+  loginLimiter,
   async (req: Request, res: Response): Promise<void> => {
     const { email, password } = req.body as { email: string; password: string };
 
@@ -99,7 +99,10 @@ router.post(
       return;
     }
 
-    const { data, error } = await supabase.auth.signInWithPassword({
+    // Use a per-request client — signing in on the shared service-role client
+    // would make it send this user's token on every later backend query.
+    const authClient = createEphemeralAuthClient();
+    const { data, error } = await authClient.auth.signInWithPassword({
       email,
       password,
     });
@@ -126,7 +129,7 @@ router.post(
 
 router.post(
   "/complete-profile",
-  authLimiter,
+  signupLimiter,
   async (req: Request, res: Response): Promise<void> => {
     // Verify JWT manually (same pattern as /logout)
     const token = req.headers.authorization?.split("Bearer ")[1];
@@ -226,7 +229,9 @@ router.post("/logout", async (req: Request, res: Response): Promise<void> => {
   const token = req.headers.authorization?.split("Bearer ")[1];
 
   if (token) {
-    await supabase.auth.admin.signOut(token);
+    // "local" ends only this device's session; the default "global" would
+    // log the user out everywhere
+    await supabase.auth.admin.signOut(token, "local");
   }
 
   res.json({ message: "Logged out successfully" });
