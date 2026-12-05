@@ -6,6 +6,9 @@ import type {
   SectionDefinition,
 } from "../types/index.js";
 
+// Statuses where the work is finished: a past due date no longer counts as overdue
+const SETTLED_STATUSES = ["done", "resolved", "closed"] as const;
+
 // ─── Build User Context ───────────────────────────────────────────────────────
 
 export async function buildUserContext(
@@ -49,15 +52,22 @@ export async function buildUserContext(
       .from("issues")
       .select("*", { count: "exact", head: true })
       .eq("project_id", projectId)
-      .lt("due_date", new Date().toISOString())
-      .neq("status", "done"),
+      // due_date is a plain date: overdue once the due day has passed, so
+      // compare with today's date, not the current timestamp (which made an
+      // issue overdue from the first moment of its own due day). The server
+      // runs in UTC, so "today" is the UTC date.
+      .lt("due_date", new Date().toISOString().slice(0, 10))
+      // Settled issues are never overdue. Keep in step with SETTLED_STATUSES
+      // in flowboard-frontend/src/utils/overdue.ts.
+      .not("status", "in", `(${SETTLED_STATUSES.join(",")})`),
 
     supabase
       .from("issues")
       .select("*", { count: "exact", head: true })
       .eq("project_id", projectId)
       .eq("type", "bug")
-      .neq("status", "closed"),
+      // An open bug is one that isn't settled, the same rule as overdue.
+      .not("status", "in", `(${SETTLED_STATUSES.join(",")})`),
   ]);
 
   if (!user || !member || !project) {
