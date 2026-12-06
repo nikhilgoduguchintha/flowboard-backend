@@ -19,7 +19,7 @@ export async function buildUserContext(
     { data: user },
     { data: member },
     { data: project },
-    { data: activeSprint },
+    { data: sprints },
     { count: issuesAssigned },
     { count: overdueCount },
     { count: openBugs },
@@ -37,10 +37,9 @@ export async function buildUserContext(
 
     supabase
       .from("sprints")
-      .select("status, end_date")
+      .select("status, created_at")
       .eq("project_id", projectId)
-      .eq("status", "active")
-      .maybeSingle(),
+      .order("created_at", { ascending: false }),
 
     supabase
       .from("issues")
@@ -86,14 +85,24 @@ export async function buildUserContext(
     projectId,
     projectType: project.type as "scrum" | "kanban",
     role: member.role as "manager" | "developer",
-    sprintStatus: (activeSprint?.status ??
-      "none") as UserContext["sprintStatus"],
+    sprintStatus: pickSprintStatus(sprints ?? []),
     daysInProject,
     issuesAssigned: issuesAssigned ?? 0,
     hasOverdueIssues: (overdueCount ?? 0) > 0,
     openBugs: openBugs ?? 0,
     hour: new Date().getHours(),
   };
+}
+
+// The project's sprint state, by what matters most: a running sprint, then
+// one being planned, then a closed one (newest first), else none.
+function pickSprintStatus(
+  sprints: { status: string }[]
+): UserContext["sprintStatus"] {
+  for (const status of ["active", "planning", "closed"] as const) {
+    if (sprints.some((s) => s.status === status)) return status;
+  }
+  return "none";
 }
 
 // ─── Resolve Layout ───────────────────────────────────────────────────────────
@@ -129,6 +138,7 @@ const PROP_RESOLVERS: Record<string, PropsResolver> = {
   sprint_board: (ctx) => ({
     projectId: ctx.projectId,
     sprintStatus: ctx.sprintStatus,
+    role: ctx.role,
   }),
 
   kanban_board: (ctx) => ({

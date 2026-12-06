@@ -4,6 +4,8 @@ import { supabase } from "../lib/supabase";
 import { invalidateProjectLayout } from "../services/cacheService";
 import { pushToProject } from "../services/sseManager";
 import { requireMembership, requireRole } from "../middleware/authorize";
+import { validate } from "../middleware/validate";
+import { createSprintRules } from "../validators/sprints";
 
 const router = Router();
 
@@ -33,6 +35,7 @@ router.get(
 router.post(
   "/:projectId/sprints",
   requireRole("manager"),
+  validate(createSprintRules),
   async (req: Request, res: Response): Promise<void> => {
     const { projectId } = req.params as { projectId: string };
     const { name, goal, startDate, endDate } = req.body as {
@@ -42,8 +45,18 @@ router.post(
       endDate?: string;
     };
 
-    if (!name) {
-      res.status(400).json({ error: "Sprint name is required" });
+    // One sprint in planning at a time: it is the next sprint to start
+    const { data: planned } = await supabase
+      .from("sprints")
+      .select("name")
+      .eq("project_id", projectId)
+      .eq("status", "planning")
+      .maybeSingle();
+
+    if (planned) {
+      res.status(409).json({
+        error: `Sprint "${planned.name}" is already being planned. Start it before creating another.`,
+      });
       return;
     }
 
@@ -52,9 +65,9 @@ router.post(
       .insert({
         project_id: projectId,
         name,
-        goal,
-        start_date: startDate,
-        end_date: endDate,
+        goal: goal || null,
+        start_date: startDate || null,
+        end_date: endDate || null,
         status: "planning",
       })
       .select()
@@ -111,12 +124,31 @@ router.post(
       return;
     }
 
+    // Only a sprint still in planning can start (never re-open a closed one)
+    const { data: target } = await supabase
+      .from("sprints")
+      .select("status")
+      .eq("id", sprintId)
+      .eq("project_id", projectId)
+      .maybeSingle();
+
+    if (!target) {
+      res.status(404).json({ error: "Sprint not found" });
+      return;
+    }
+
+    if (target.status !== "planning") {
+      res.status(400).json({ error: "Only a sprint in planning can be started" });
+      return;
+    }
+
     // Start the sprint
     const { data, error } = await supabase
       .from("sprints")
       .update({ status: "active" })
       .eq("id", sprintId)
       .eq("project_id", projectId)
+      .eq("status", "planning")
       .select()
       .single();
 
@@ -170,7 +202,7 @@ router.post(
     // Confirm the sprint belongs to this project before touching any issues
     const { data: sprint } = await supabase
       .from("sprints")
-      .select("id")
+      .select("id, status")
       .eq("id", sprintId)
       .eq("project_id", projectId)
       .maybeSingle();
@@ -180,13 +212,19 @@ router.post(
       return;
     }
 
-    // Move incomplete issues back to backlog
+    if (sprint.status !== "active") {
+      res.status(400).json({ error: "Only an active sprint can be closed" });
+      return;
+    }
+
+    // Move unfinished issues back to the backlog. Settled ones (done,
+    // resolved, closed) stay with the sprint they were finished in.
     const { error: moveError } = await supabase
       .from("issues")
       .update({ sprint_id: null })
       .eq("project_id", projectId)
       .eq("sprint_id", sprintId)
-      .neq("status", "done");
+      .not("status", "in", "(done,resolved,closed)");
 
     if (moveError) {
       res
