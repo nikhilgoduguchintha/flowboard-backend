@@ -5,6 +5,17 @@ import { loginLimiter, signupLimiter } from "../middleware/rateLimiter";
 
 const router = Router();
 
+// The site the confirmation link should return to: the one the signup came
+// from when it is an allowed frontend (FRONTEND_URL may list several),
+// otherwise the first one listed
+function frontendOrigin(req: Request): string {
+  const allowed = (process.env.FRONTEND_URL ?? "http://localhost:5173")
+    .split(",")
+    .map((url) => url.trim());
+  const origin = req.headers.origin;
+  return origin && allowed.includes(origin) ? origin : allowed[0];
+}
+
 // ─── Sign Up ──────────────────────────────────────────────────────────────────
 
 router.post(
@@ -46,18 +57,28 @@ router.post(
       return;
     }
 
-    // Create Supabase auth user
-    const { data: auth, error: authError } =
-      await supabase.auth.admin.createUser({
-        email,
-        password,
-        email_confirm: true,
-      });
+    // Create the auth user unconfirmed: Supabase emails a confirmation link
+    // and refuses password login until it is clicked. Marking the email as
+    // confirmed here would let anyone claim an address they don't own.
+    const authClient = createEphemeralAuthClient();
+    const { data: auth, error: authError } = await authClient.auth.signUp({
+      email,
+      password,
+      options: { emailRedirectTo: `${frontendOrigin(req)}/auth/callback` },
+    });
 
     if (authError || !auth.user) {
       res
         .status(400)
         .json({ error: authError?.message ?? "Failed to create auth user" });
+      return;
+    }
+
+    // Supabase answers a signup for an existing email with a stand-in user
+    // that has no identities, and sends no email
+    if (auth.user.identities?.length === 0) {
+      const message = "An account with this email already exists";
+      res.status(400).json({ error: message, fields: { email: message } });
       return;
     }
 
@@ -82,7 +103,7 @@ router.post(
       return;
     }
 
-    res.status(201).json({ user });
+    res.status(201).json({ user, confirmEmail: true });
   }
 );
 
@@ -106,6 +127,12 @@ router.post(
       email,
       password,
     });
+
+    if (error?.code === "email_not_confirmed") {
+      const message = "Confirm your email first. The link is in your inbox.";
+      res.status(400).json({ error: message, fields: { email: message } });
+      return;
+    }
 
     if (error || !data.session) {
       res.status(401).json({ error: "Invalid email or password" });

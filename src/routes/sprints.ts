@@ -217,7 +217,23 @@ router.post(
       return;
     }
 
-    // Move unfinished issues back to the backlog. Settled ones (done,
+    // Close the sprint first. The status check in the update means only one
+    // request can close it, even if two arrive at once.
+    const { data, error } = await supabase
+      .from("sprints")
+      .update({ status: "closed" })
+      .eq("id", sprintId)
+      .eq("project_id", projectId)
+      .eq("status", "active")
+      .select()
+      .maybeSingle();
+
+    if (error || !data) {
+      res.status(409).json({ error: "This sprint was already closed" });
+      return;
+    }
+
+    // Then move unfinished issues back to the backlog. Settled ones (done,
     // resolved, closed) stay with the sprint they were finished in.
     const { error: moveError } = await supabase
       .from("issues")
@@ -227,25 +243,17 @@ router.post(
       .not("status", "in", "(done,resolved,closed)");
 
     if (moveError) {
-      res
-        .status(500)
-        .json({ error: "Failed to move incomplete issues to backlog" });
-      return;
-    }
+      // Undo the close so the sprint and its issues stay in step. No issue
+      // moved: a failed update changes no rows.
+      await supabase
+        .from("sprints")
+        .update({ status: "active" })
+        .eq("id", sprintId)
+        .eq("project_id", projectId);
 
-    // Close sprint
-    const { data, error } = await supabase
-      .from("sprints")
-      .update({ status: "closed" })
-      .eq("id", sprintId)
-      .eq("project_id", projectId)
-      .select()
-      .single();
-
-    if (error || !data) {
-      res
-        .status(400)
-        .json({ error: error?.message ?? "Failed to close sprint" });
+      res.status(500).json({
+        error: "Couldn't move unfinished issues to the backlog, so the sprint is still active. Please try again.",
+      });
       return;
     }
 

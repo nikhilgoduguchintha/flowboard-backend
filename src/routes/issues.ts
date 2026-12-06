@@ -12,7 +12,16 @@ import {
   createIssueRules,
   updateIssueRules,
   updateStatusRules,
+  isStatusAllowed,
+  BUG_ONLY_MESSAGE,
 } from "../validators/issues";
+
+// An issue's type is fixed once created, so a status change is checked
+// against the type stored on the issue
+async function statusErrorFor(issueId: string, status: string): Promise<string | null> {
+  const { data } = await supabase.from("issues").select("type").eq("id", issueId).single();
+  return data && !isStatusAllowed(data.type, status) ? BUG_ONLY_MESSAGE : null;
+}
 
 const router = Router();
 
@@ -201,6 +210,14 @@ router.patch(
       typeFields?: Record<string, unknown>;
     };
 
+    if (status !== undefined) {
+      const statusError = await statusErrorFor(req.params.issueId as string, status);
+      if (statusError) {
+        res.status(400).json({ error: statusError, fields: { status: statusError } });
+        return;
+      }
+    }
+
     const refErrors = await validateIssueRefs(req.issueProjectId!, {
       sprintId,
       assigneeId,
@@ -266,6 +283,12 @@ router.patch(
   validate(updateStatusRules),
   async (req: Request, res: Response): Promise<void> => {
     const { status } = req.body as { status: string };
+
+    const statusError = await statusErrorFor(req.params.issueId as string, status);
+    if (statusError) {
+      res.status(400).json({ error: statusError, fields: { status: statusError } });
+      return;
+    }
 
     const { data, error } = await supabase
       .from("issues")

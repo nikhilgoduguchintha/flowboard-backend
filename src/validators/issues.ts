@@ -18,6 +18,17 @@ export const ISSUE_STATUSES = [
   "closed",
 ] as const;
 
+// Statuses each type can use: every type moves through the board's columns;
+// testing, resolved and closed are a bug's own steps.
+// Keep in step with flowboard-frontend/src/utils/statusColors.ts.
+const BUG_ONLY_STATUSES = ["testing", "resolved", "closed"];
+
+export function isStatusAllowed(type: string, status: string): boolean {
+  return type === "bug" || !BUG_ONLY_STATUSES.includes(status);
+}
+
+export const BUG_ONLY_MESSAGE = "Testing, Resolved and Closed are for bugs only";
+
 // ─── Field Rules ──────────────────────────────────────────────────────────────
 // Nullable fields accept `null` to clear them. An empty string is NOT a way to
 // clear a value — it's rejected like any other invalid input.
@@ -100,7 +111,11 @@ export const createIssueRules = [
     .withMessage(`Type must be one of: ${ISSUE_TYPES.join(", ")}`),
   title(),
   description(),
-  status().optional(),
+  status()
+    .optional()
+    .bail()
+    .custom((value: string, { req }) => isStatusAllowed(req.body?.type, value))
+    .withMessage(BUG_ONLY_MESSAGE),
   priority().optional(),
   uuidOrNull("assigneeId", "Assignee", "leave it unassigned"),
   uuidOrNull("sprintId", "Sprint", "keep it in the backlog"),
